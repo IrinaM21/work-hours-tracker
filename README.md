@@ -1,4 +1,4 @@
-# work-is-fun
+# work-hours-tracker
 
 A work-hours tracker built with Streamlit. Log minutes worked, see your daily history, watch a log-scale progress bar climb toward 10,000 hours, and earn break suggestions and milestone rewards along the way.
 
