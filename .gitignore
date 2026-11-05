@@ -15,8 +15,14 @@ env/
 .idea/
 .vscode/
 
+# personal data
 breaks.txt
-
-rewards.txt
-
+rewards*.txt
 hours.txt
+tasks.numbers
+*.csv
+*.pkl
+settings.json
+refs/
+
+utils.py
