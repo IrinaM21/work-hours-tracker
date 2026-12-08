@@ -6,13 +6,14 @@ Made for one person's workflow (classes, areas, and goals are set in `utils.py`)
 
 ## Features
 
-- **Dashboard**: total hours worked on a progress bar ticked at your next reward milestones. pick a date (MM/DD/YYYY) to see every session logged that day + notes.
+- **Dashboard**: total hours worked on a progress bar ticked at your next reward milestones, a plan button, today's plan, and a searchable task/commitment picker to log work.
+- **Notes**: a calendar heatmap of hours per day over the last 6 months (brightest at the daily hour goal). pick a date (MM/DD/YYYY) to see every session logged that day + notes, and add notes to that day (stamped now for today, or at a chosen time for past days).
 - **Log time**: log minutes worked against a task, mark if the task is complete, and add notes on the work process.
-- **Tasks**: add, edit, delete, and log tasks in app. tasks >= 4 hours due within a week are split into 2 hour blocks spread between now and the deadline.
+- **Tasks**: add, edit, delete, and log tasks in app. tasks >= 2 hours are split into even blocks of about 1 hour, spread between now and the deadline.
 - **Commitments**: fixed-time events (day, time, duration). their time is subtracted from available work time when planning.
-- **Planning**: plan today or the next week. tasks are ordered by Eisenhower quartile, then deadline, and added until the daily hour goal or work day end is reached.
-- **Weekly review**: analyze past trends to inform future planning. shows results (grade trends per class and assignment type). charts visualize time management: changes in productivity over time (hours per day with a 7 day rolling mean), which tasks took longer than expected (est vs true mins), how time is allocated (efficiency per day by long/short goal), and how much daily work deviates from the plan (estimate error over time). + LLM summary of daily notes (in progress)
-- **Grades and daily notes**: add grades and timestamped daily notes in app.
+- **Planning**: plan today and the week ahead from the dashboard, with work ending at the work day end setting. tasks are ordered by due day, then priority (quartile importance + grade priority, where classes with a lower estimated grade rank higher), and added until the daily hour goal or work day end is reached.
+- **Weekly review**: analyze past trends to inform future planning. shows results (estimated grade per class as a bar with the task priority it adds, grade trends per class and assignment type). charts visualize time management: changes in productivity over time (hours per day with a 7 day rolling mean), which tasks took longer than expected (est vs true mins), how time is allocated (efficiency per day by long/short goal), and how much daily work deviates from the plan (estimate error over time). + LLM summary of daily notes (in progress)
+- **Grades and daily notes**: add grades and timestamped daily notes in app (grades on add past logs, notes on the notes page). set each class's assignment type weights in settings to see an estimated grade on the weekly review page.
 - **Add past logs**: log sessions retroactively.
 - **Settings**: daily hour goal (default 8h), work day end, week start, min work session.
 - **Break suggestions**: when the logged session is at least 25min, a random suggestion is drawn from `refs/breaks.txt`.
@@ -53,13 +54,21 @@ Then edit `AREAS`, `CLASSES`, and `GOALS` in `utils.py` to match your own. `util
 
 ## Run
 
+To bring over data from before the switch to SQLite (`tasks.pkl`, `grades.csv`, `daily_notes.csv`, moved into `refs/`), run once:
+
+```bash
+python migrate.py
+```
+
+Then:
+
 ```bash
 streamlit run main.py
 ```
 
 ## Data files
 
-All data files are personal and gitignored.
+All data files are personal and gitignored. Tasks, commitments, grades, and notes are in `work.db` (SQLite); hours, rewards, breaks, and settings stay in their files. See [design-decisions/data.md](design-decisions/data.md) for the schema.
 
 ### `refs/breaks.txt`
 One break suggestion per line.
@@ -76,30 +85,17 @@ One milestone per line in `hours:description` format, ascending. Rewards are con
 ### `settings.json`
 `hour_goal`, `work_day_end`, `week_start`, `min_work_session`.
 
-### `tasks.pkl`
-Pickled `{"task_dict": ..., "commitments": ...}`. All task values are stored as str.
+### `work.db`
+SQLite, created on first run. Dates are ISO text (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM`), shown as MM/DD/YYYY in the app.
 
-Task attributes:
-- task_name: the name of the task
-- long_goal: associated long-term goal, from `GOALS`
-- short_goal: associated short-term goal/area towards long_goal
-- due MM/DD/YY: deadline date
-- due HH:MM: deadline time (24h)
-- est_mins: expected duration in minutes
-- quartile: Eisenhower matrix quartile, where Urgent=[Q1,Q3], Important=[Q1,Q2]
-- mvp: short description of minimum requirements
-- max: short description of additional steps to complete if time remains
-- true_mins: actual time spent on task in minutes, empty until first log
-- done: "Y" or "N"
-- notes: notes on work process, i.e. why true_mins > est_mins. appended with "; " on each log
+- `items`: one id per task, commitment, or grade, so ids are unique across all three
+- `tasks`: task_name, long_goal (from `GOALS`), short_goal (area), due, est_mins, quartile (Eisenhower, Urgent=[Q1,Q3], Important=[Q1,Q2]), mvp (minimum requirements), max (extra steps if time remains), true_mins, done (0/1)
+- `commitments`: name, start, duration (mins), done (0/1)
+- `grades`: name, class, type, date, score
+- `notes`: notes on a task, commitment, or grade (`item_id`), or daily notes (`item_id` NULL), with the date and time written
 
-Commitment attributes (keyed by name): day (MM/DD/YY), time (HH:MM, 24h), duration (mins), notes, done.
-
-### `daily_notes.csv`
-Columns `date,time,note`.
-
-### `grades.csv`
-Columns `name,class,type,date,score,notes`. created on first grade added.
+### `refs/hours.csv`
+Work log, one `unix time,mins,task or commitment name` per line.
 
 ### `refs/rewards-log.txt`
 Earned rewards, one `hours:description` per line.
@@ -108,17 +104,19 @@ Earned rewards, one `hours:description` per line.
 
 - `main.py`: entry point
 - `app.py`: Streamlit UI, one method per page
+- `db.py`: SQLite connection and shared note/id helpers
+- `queries.py`: schema and all SQL queries
+- `migrate.py`: one-time move of old pkl/csv data into `work.db`
 - `planner.py`: tasks, commitments, planning logic
-- `workdata.py`: hour logs, daily notes, breaks, rewards
+- `workdata.py`: hour logs, notes, breaks, rewards
 - `weeklyreview.py`: weekly review charts, grades
 - `assistant.py`: retrieval + local LLM
 - `settings.py`: settings load/save
-- `utils.example.py`: template for `utils.py` (gitignored), with shared constants (columns, areas, classes, file paths) and file read/write helpers
+- `utils.example.py`: template for `utils.py` (gitignored), with shared constants (areas, classes, goals, file paths) and file read/write helpers
 
 ## Future work
 
 - Planner: refactor `plan()` to separate day and week planning, and add a work start time setting (week plans currently start each day at midnight)
-- Dashboard: refactor how the top 5 focus tasks are picked
 - Assistant: chunk notes so retrieval fits the LLM context limit (currently exceeds it, so the page is disabled), and split into subagents
 - Agent (tools: scrape tasks from user input websites, chat, custom visualizations, update tasks, better duration prediction and task recommendation)
 - Smarter break suggestion (currently random)

@@ -1,22 +1,15 @@
 # copy to utils.py and fill in your own areas and classes:
 #   cp utils.example.py utils.py
 
-import datetime as dt
-
-COLS = ["task_name","long_goal","short_goal","due MM/DD/YY","due HH:MM","est_mins","quartile","mvp","max","true_mins","done","notes"]
 # short-term goals / areas tasks belong to. include your CLASSES here
 AREAS = ["class1","class2","area1","area2"]
-GRADE_COLS = ["name", "class", "type", "date", "score", "notes"]
 # classes you track grades for, matched as str
 CLASSES = ["class1", "class2"]
 GOALS = ["goal1", "goal2", "goal3"]
 QUARTILES = ["1", "2", "3", "4"]
 
-# file paths, all read/written through Utils.readwrite
-TASKS_PATH = "./tasks.pkl"
+# file paths, all read/written through Utils.readwrite. tasks, commitments, grades, notes are in the sqlite db (db.py)
 SETTINGS_PATH = "./settings.json"
-GRADES_PATH = "./grades.csv"
-DAILY_NOTES_PATH = "./daily_notes.csv"
 HOURS_PATH = "refs/hours.csv"
 REWARDS_PATH = "refs/rewards.txt"
 BREAKS_PATH = "refs/breaks.txt"
@@ -54,11 +47,6 @@ class Utils:
             if handle_except:
                 return handle_except(e)
             raise e
-
-    @staticmethod
-    def parse_due(day, time):
-        # "MM/DD/YY", "HH:MM" -> datetime
-        return dt.datetime.strptime(day + " " + time, "%m/%d/%y %H:%M")
 
     @staticmethod
     def convert_24h(time):

@@ -18,7 +18,8 @@ class Settings(Utils):
             "hour_goal":8,
             "work_day_end":'11:59 PM',
             "week_start":'Sun',
-            "min_work_session":25
+            "min_work_session":25,
+            "grade_weights":{} # class -> {assignment type -> weight %}, empty until set in settings
             }
         self.readwrite('write', SETTINGS_PATH, self.write_settings)
         return self.settings
@@ -26,6 +27,7 @@ class Settings(Utils):
     def __init__(self):
         # init with settings that are annoying to reset yourself on start
         self.settings = self.readwrite('read', SETTINGS_PATH, self.read_existing_settings, self.create_new_settings)
+        self.settings.setdefault("grade_weights", {}) # settings files from before grade weights
 
     def __getitem__(self, setting):
         return self.settings[setting]

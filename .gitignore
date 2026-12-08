@@ -22,7 +22,13 @@ hours.txt
 tasks.numbers
 *.csv
 *.pkl
+*.db
+*.db-journal
 settings.json
 refs/
 
 utils.py
+
+todos.md
+
+migrate.py

@@ -1,12 +1,14 @@
 
-import csv
 import random
 import time
 import pandas as pd
-from datetime import datetime
+import plotly.graph_objects as go
+from datetime import datetime, date, timedelta
 
-from utils import Utils, DAILY_NOTES_PATH, HOURS_PATH, REWARDS_PATH, BREAKS_PATH, REWARDS_LOG_PATH
+from utils import Utils, HOURS_PATH, REWARDS_PATH, BREAKS_PATH, REWARDS_LOG_PATH
 from settings import Settings
+from db import get_conn, add_note
+from queries import queries as q
 
 LOG_COLS = ["datetime", "mins", "task"]
 
@@ -25,14 +27,11 @@ class WorkData(Utils):
             - breaks: break options from BREAKS_PATH (str list)
             - daily_goal: From settings hour_goal, goal total hr/day
             - logs_df: Load work logs from HOURS_PATH (pandas DataFrame)
-            - daily_notes: "MM/DD/YY" -> list of (time written, note) that day, from DAILY_NOTES_PATH
         '''
         self.breaks = []
         self.rhr = []
         self.daily_goal = Settings()["hour_goal"]
         self.logs_df = self.readwrite('read', HOURS_PATH, read_logs, self.create_logs)
-        self.daily_notes = {}
-        self.load_daily_notes()
 
     def create_logs(self, e):
         # missing file -> create it empty, start with no logs
@@ -41,37 +40,15 @@ class WorkData(Utils):
         self.readwrite('write', HOURS_PATH, lambda f: None)
         return pd.DataFrame(columns=LOG_COLS)
 
-    @staticmethod
-    def read_daily_notes(f):
-        # one row per note -> "MM/DD/YY" -> list of (time written "HH:MM AM/PM", note)
-        daily_notes = {}
-        for row in csv.DictReader(f):
-            daily_notes.setdefault(row["date"], []).append((row.get("time") or "", row["note"])) # older rows have no time
-        return daily_notes
+    def add_daily_note(self, day, time_written, note):
+        # day datetime.date, time_written "HH:MM" (24h)
+        conn = get_conn()
+        with conn:
+            add_note(conn, None, note, datetime.combine(day, datetime.strptime(time_written, "%H:%M").time()))
 
-    def write_daily_notes(self, f):
-        writer = csv.writer(f)
-        writer.writerow(["date", "time", "note"])
-        for date, notes in self.daily_notes.items():
-            for time_written, note in notes:
-                writer.writerow([date, time_written, note])
-
-    def create_daily_notes(self, e):
-        # if cannot read, must be a missing file -> create with just the header
-        if not isinstance(e, FileNotFoundError):
-            raise e # else -> unexpected exception, raise
-        self.daily_notes = {}
-        self.readwrite('write', DAILY_NOTES_PATH, self.write_daily_notes)
-        return self.daily_notes
-
-    def load_daily_notes(self):
-        self.daily_notes = self.readwrite('read', DAILY_NOTES_PATH, self.read_daily_notes, self.create_daily_notes)
-        return self.daily_notes
-
-    def add_daily_note(self, date, time_written, note):
-        # date "MM/DD/YY", time_written "HH:MM AM/PM". rewrite the whole file to keep it current
-        self.daily_notes.setdefault(date, []).append((time_written, note.strip()))
-        self.readwrite('write', DAILY_NOTES_PATH, self.write_daily_notes)
+    def notes_on(self, day):
+        # every note written on day (datetime.date): daily notes and notes on tasks, commitments, grades
+        return [dict(r) for r in get_conn().execute(q["notes_on_day"], (day.strftime("%Y-%m-%d"),))]
 
     def load_rewards(self):
         '''
@@ -115,6 +92,41 @@ class WorkData(Utils):
         if self.logs_df.empty:
             return datetime.now().date()
         return datetime.fromtimestamp(self.logs_df["datetime"].min()).date()
+
+    def hours_heatmap(self, weeks=26, week_start="Sun"):
+        '''
+        Calendar heatmap of hours per day, one column per week, one row per weekday, ending this week
+        Color (dark theme): none logged -> gray, then dark -> bright blue up to the daily hour goal (more than the goal stays brightest)
+        '''
+        days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        days = days[days.index(week_start):] + days[:days.index(week_start)]
+        today = date.today()
+        first = today - timedelta(days=days.index(today.strftime("%a")) + 7*(weeks-1)) # start of first week
+        logged = self.logs_df["datetime"].map(lambda t: datetime.fromtimestamp(t).date())
+        hours = (self.logs_df["mins"].groupby(logged).sum() / 60).to_dict()
+
+        # future days this week stay empty
+        z = [[None]*weeks for _ in days]
+        text = [[""]*weeks for _ in days]
+        ticks = {}
+        for k in range((today - first).days + 1):
+            d = first + timedelta(days=k)
+            z[k % 7][k // 7] = hours.get(d, 0)
+            text[k % 7][k // 7] = f"{d:%m/%d/%Y}: {hours.get(d, 0):.2f} hrs"
+            # label the first week of each month, and the first column if the next label isn't right beside it
+            if k % 7 == 0 and (d.day <= 7 or (k == 0 and d.day <= 14)):
+                ticks[k // 7] = d.strftime("%b")
+
+        goal = max(self.daily_goal, 1)
+        fig = go.Figure(go.Heatmap(
+            z=z, text=text, hovertemplate="%{text}<extra></extra>", xgap=3, ygap=3, zmin=0, zmax=goal,
+            colorscale=[[0, "rgba(128,128,128,0.15)"], [1e-6, "#184f95"], [0.25, "#256abf"], [0.5, "#3987e5"], [0.75, "#6da7ec"], [1, "#b7d3f6"]],
+            colorbar=dict(title="hrs", thickness=10, len=0.9),
+        ))
+        fig.update_layout(height=230, margin=dict(l=0, r=0, t=10, b=0), plot_bgcolor="rgba(0,0,0,0)")
+        fig.update_xaxes(tickvals=list(ticks), ticktext=list(ticks.values()), showgrid=False, zeroline=False)
+        fig.update_yaxes(tickvals=list(range(7)), ticktext=days, autorange="reversed", showgrid=False, zeroline=False, scaleanchor="x")
+        return fig
 
     def get_total_hrs(self):
         return self.logs_df["mins"].sum()/60

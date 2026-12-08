@@ -1,134 +1,143 @@
-import pickle as pkl
 import datetime as dt
 
-from utils import Utils, COLS, TASKS_PATH
+from utils import Utils
+from db import get_conn, new_item, delete_item, add_note, set_notes, iso
+from queries import queries as q
 
 class Planner(Utils):
-    def __init__(self, path=TASKS_PATH):
-        self.path = path
-        self.state = self.load()
+    '''
+    Tasks and commitments, stored in sqlite (see db.py). Both are identified by id, unique across tasks, commitments, and grades.
+    Rows come back as dicts, with due/start as 'YYYY-MM-DD HH:MM', done as 0/1, and notes joined by "; "
+    '''
+    def __init__(self):
+        self.conn = get_conn()
 
-    def save(self, path=None, state=None):
-        path = path or self.path
-        state = state or self.state
-        if not state or "task_dict" not in state:
-            raise Exception("invalid state. must be {'task_dict':task_dict}")
+    def rows(self, query, *args):
+        # id -> row dict, in query order
+        return {r["id"]: dict(r) for r in self.conn.execute(q[query], args)}
 
-        self.readwrite('write', path, lambda f: pkl.dump(state, f))
+    def row(self, query, *args):
+        r = self.conn.execute(q[query], args).fetchone()
+        return dict(r) if r else None
 
-    @staticmethod
-    def new_state(e):
-        # missing, empty, or unreadable file -> start with no tasks
-        if not isinstance(e, (FileNotFoundError, EOFError, pkl.UnpicklingError)):
-            raise e # else -> unexpected exception, raise
-        return {"task_dict":{col: [] for col in COLS}}
+    #### tasks ####
 
-    def load(self, path=None):
-        path = path or self.path
-        state = self.readwrite('read', path, pkl.load, self.new_state)
-        state.setdefault("commitments", {})
-        self.state = state
-        return state
+    def tasks(self, open_only=False):
+        # id -> task, in the order added
+        return self.rows("open_tasks" if open_only else "all_tasks")
+
+    def task(self, task_id):
+        return self.row("get_task", task_id)
 
     def add_task(self, task):
-        # task: col -> value, missing cols are left blank
-        # tasks >= 4 hours due within a week are broken into 2 hour blocks spread between now and the deadline
+        # task: field -> value, due as 'YYYY-MM-DD HH:MM'. optional true_mins, done (bool), notes (past logs)
+        # tasks >= 2 hours are broken into even blocks of about 1 hour, spread between now and the deadline
         now = dt.datetime.now()
-        td = self.state["task_dict"]
-        est = int(task["est_mins"])
-        deadline = self.parse_due(task["due MM/DD/YY"], task["due HH:MM"])
+        est = int(task.get("est_mins") or 0)
+        deadline = dt.datetime.fromisoformat(task["due"])
         blocks = [est]
-        if est >= 240 and now < deadline <= now + dt.timedelta(weeks=1): # past tasks (retroactive logs) aren't split
-            blocks = [120] * int(est / 120) + ([est % 120] if est % 120 else [])
+        if est >= 120 and now < deadline: # past tasks (retroactive logs) aren't split
+            n = round(est / 60)
+            size, extra = divmod(est, n)
+            blocks = [size + (k < extra) for k in range(n)] # sizes differ by at most 1 min, sum to est
         step = (deadline - now) / len(blocks)
-        for k, mins in enumerate(blocks):
-            due = now + (k+1)*step
-            block = {**task, "est_mins":mins, "due MM/DD/YY":due.strftime("%m/%d/%y"), "due HH:MM":due.strftime("%H:%M")}
-            for col in COLS:
-                td[col] += [str(block.get(col, "")).strip()]
-        return td
+        ids = []
+        with self.conn:
+            for k, mins in enumerate(blocks):
+                due = now + (k+1)*step
+                i = new_item(self.conn, "task")
+                self.conn.execute(q["add_task"], (i, task["task_name"].strip(), task.get("long_goal", ""), task.get("short_goal", ""),
+                                                  iso(due), mins, int(task.get("quartile") or 4), task.get("mvp", "").strip(),
+                                                  task.get("max", "").strip(), int(task.get("true_mins") or 0), int(bool(task.get("done")))))
+                add_note(self.conn, i, task.get("notes", ""), min(due, now)) # past logs: dated when the work was done
+                ids.append(i)
+        return ids
 
-    def add_commitment(self, name, day, time, duration):
-        # day "MM/DD/YY", time "HH:MM" (24h), duration in mins. returns the name it was saved under
-        commit = self.state["commitments"]
-        name = name.strip()
-        if name in commit:
-            # repeated name -> append count of ones with that name so none are overwritten
-            name = f"{name} {sum(name in c for c in commit)}"
-        commit[name] = {"day":day, "time":time, "duration":int(duration)}
-        return name
+    def update_task(self, task_id, task):
+        # overwrite task's fields (as in add_task, plus true_mins, done, notes)
+        with self.conn:
+            self.conn.execute(q["update_task"], (task["task_name"].strip(), task["long_goal"], task["short_goal"], task["due"],
+                                                 int(task["est_mins"]), int(task["quartile"]), task["mvp"].strip(), task["max"].strip(),
+                                                 int(task["true_mins"]), int(bool(task["done"])), task_id))
+            set_notes(self.conn, task_id, task["notes"])
 
-    def update_task(self, i, task):
-        # overwrite task i's fields with task (col -> value)
-        td = self.state["task_dict"]
-        for col in COLS:
-            td[col][i] = str(task[col]).strip()
+    def delete_task(self, task_id):
+        delete_item(self.conn, task_id)
 
-    def delete_task(self, i):
-        td = self.state["task_dict"]
-        for col in COLS:
-            td[col].pop(i)
+    def log_task(self, task_id, mins, notes, done):
+        # add to task's true mins and notes, done is bool
+        with self.conn:
+            self.conn.execute(q["log_task"], (int(mins), int(done), task_id))
+            add_note(self.conn, task_id, notes)
 
-    def log_task(self, i, mins, notes, done):
-        # add to task i's true mins and notes, done is "Y"/"N"
-        td = self.state["task_dict"]
-        td["true_mins"][i] = str(int(td["true_mins"][i] or 0) + int(mins)) # blank until first log
-        td["notes"][i] = "; ".join(n for n in [td["notes"][i], notes.strip()] if n)
-        td["done"][i] = done
+    #### commitments ####
 
-    def update_commitment(self, old_name, name, day, time, duration, notes):
-        # replace commitment old_name, name can change
-        self.delete_commitment(old_name)
-        name = self.add_commitment(name, day, time, duration)
-        self.state["commitments"][name]["notes"] = notes.strip()
-        return name
+    def commitments(self):
+        # id -> commitment not marked done, soonest first. done ones are kept with their notes, just hidden in the app
+        return self.rows("open_commitments")
 
-    def delete_commitment(self, name):
-        del self.state["commitments"][name]
+    def commitment(self, commit_id):
+        return self.row("get_commitment", commit_id)
 
-    def log_commitment(self, name, notes, done):
-        # add to commitment's notes, done is "Y"/"N". done commitments are kept with their notes, just hidden in the app
-        commit = self.state["commitments"]
-        commit[name]["notes"] = "; ".join(n for n in [commit[name].get("notes", ""), notes.strip()] if n)
-        commit[name]["done"] = done
+    def add_commitment(self, name, start, duration):
+        # start 'YYYY-MM-DD HH:MM', duration in mins. returns its id (repeated names are fine, ids differ)
+        with self.conn:
+            i = new_item(self.conn, "commitment")
+            self.conn.execute(q["add_commitment"], (i, name.strip(), start, int(duration)))
+        return i
 
-    def open_commitments(self):
-        # commitments not marked done. older ones have no done flag
-        return {name: c for name, c in self.state["commitments"].items() if c.get("done") != "Y"}
+    def update_commitment(self, commit_id, name, start, duration, notes):
+        with self.conn:
+            self.conn.execute(q["update_commitment"], (name.strip(), start, int(duration), commit_id))
+            set_notes(self.conn, commit_id, notes)
 
-    def plan_one_day(self, now, hour_goal, stop_time, planned=[]):
+    def delete_commitment(self, commit_id):
+        delete_item(self.conn, commit_id)
+
+    def log_commitment(self, commit_id, notes, done):
+        # add to commitment's notes, done is bool
+        with self.conn:
+            self.conn.execute(q["log_commitment"], (int(done), commit_id))
+            add_note(self.conn, commit_id, notes)
+
+    #### planning ####
+
+    def rank(self, task, priorities):
+        # due day first, then highest grade priority + importance (4 - quartile), then exact due time
+        due = dt.datetime.fromisoformat(task["due"])
+        priority = priorities.get(task["short_goal"], 0) + 4 - (task["quartile"] or 4)
+        return (due.date(), -priority, due)
+
+    def plan_one_day(self, now, hour_goal, stop_time, planned=(), priorities={}):
+        # priorities: class -> grade priority, classes not in it count as 0. returns task ids
         s = now.replace(hour=stop_time.hour, minute=stop_time.minute, second=0, microsecond=0)
         left = s-now
         time = min(60*hour_goal, left.total_seconds()/60)
-        today = now.strftime("%m/%d/%y")
-        commit_today = [c for c in self.state["commitments"].values() if c["day"] == today]
-        # subtract today's commitment mins
-        time -= sum([c["duration"] for c in commit_today])
-        td = self.state["task_dict"]
-        # sort by quartile, then due date and time
-        order = sorted(range(len(td["task_name"])), key=lambda i: (td["quartile"][i], self.parse_due(td["due MM/DD/YY"][i], td["due HH:MM"][i])))
+        # subtract the day's commitment mins
+        time -= self.conn.execute(q["day_commitment_mins"], (now.strftime("%Y-%m-%d"),)).fetchone()[0]
+        tasks = self.tasks(open_only=True)
+        order = sorted(tasks.values(), key=lambda t: self.rank(t, priorities))
         task_ls = []
-        # until we run out of time, add tasks in order ^
-        for i in order:
-            # check time left, not done, and not planned on another day, if applicable
-            if time > 0 and td["done"][i] != "Y" and i not in planned:
-                time -= int(td["est_mins"][i])
-                task_ls.append(i)
+        # until we run out of time, add tasks in order ^, skipping ones planned on another day
+        for t in order:
+            if time > 0 and t["id"] not in planned:
+                time -= t["est_mins"]
+                task_ls.append(t["id"])
         return task_ls
-    
-    def plan(self, hour_goal,stop_time,one_day=True):
-        
+
+    def plan(self, hour_goal, stop_time, one_day=True, priorities={}):
+
         now = dt.datetime.now()
-        task_ls = self.plan_one_day(now, hour_goal, stop_time)
-        
+        task_ls = self.plan_one_day(now, hour_goal, stop_time, priorities=priorities)
+
         # stop time is specified --> plan 1 day
         if one_day:
             return task_ls
-        
+
         # for plan ahead (1 week)
         for i in range(1,7):
             # start from midnight
             next_day = (now + dt.timedelta(days=i)).replace(hour=0, minute=0, second=0, microsecond=0)
-            task_ls += self.plan_one_day(next_day, hour_goal, stop_time, task_ls)
-        
+            task_ls += self.plan_one_day(next_day, hour_goal, stop_time, task_ls, priorities)
+
         return task_ls

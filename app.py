@@ -1,5 +1,4 @@
 import datetime as dt
-import pandas as pd
 import streamlit as st
 
 from planner import Planner
@@ -7,7 +6,8 @@ from workdata import WorkData
 from settings import Settings
 from weeklyreview import WeeklyReview
 from assistant import Assistant
-from utils import Utils, COLS, AREAS, GOALS, QUARTILES, CLASSES
+from utils import Utils, AREAS, GOALS, QUARTILES, CLASSES
+from db import show
 
 @st.cache_resource
 def load_assistant():
@@ -25,19 +25,16 @@ class App(Utils):
         wd.load_rewards()
 
     def set_planner(self):
-        if not isinstance(self.session.get("planner"), Planner):
-            self.session.planner = Planner()
-            self.session.plan = []
-            self.session.week = []
+        # planner reads from the db, so a new one each run is cheap. plan, week: planned task ids
+        self.planner = Planner()
         self.session.setdefault("plan", [])
         self.session.setdefault("week", [])
         self.session.setdefault("done_areas", set())
-        self.planner = self.session.planner
 
     def get_review(self):
         # one WeeklyReview per session, shared by review and assistant pages. rebuilt when a review is run
         if "wr" not in self.session:
-            self.session.wr = WeeklyReview(self.planner.state["task_dict"])
+            self.session.wr = WeeklyReview()
         return self.session.wr
 
     def time_input(self, label, default):
@@ -54,26 +51,44 @@ class App(Utils):
         # selectbox index of value, first option if missing
         return options.index(value) if value in options else 0
 
-    def commitment_fields(self, name, c):
-        # commitment form inputs, filled with name and c's values. returns name, day, time, duration
-        return (st.text_input("commitment?", name),
-                st.date_input("day", dt.datetime.strptime(c["day"], "%m/%d/%y"), format="MM/DD/YYYY").strftime("%m/%d/%y"),
-                self.time_input("time", dt.datetime.strptime(c["time"], "%H:%M").strftime("%I:%M %p")),
+    def datetime_input(self, day_label, time_label, value):
+        # value 'YYYY-MM-DD HH:MM' -> date and time inputs -> same format, None if the time is invalid
+        value = dt.datetime.fromisoformat(value)
+        day = st.date_input(day_label, value.date(), format="MM/DD/YYYY")
+        time = self.time_input(time_label, value.strftime("%I:%M %p"))
+        return time and f"{day:%Y-%m-%d} {time}"
+
+    def commitment_fields(self, c):
+        # commitment form inputs, filled with c's values. returns name, start, duration
+        return (st.text_input("commitment?", c["name"]),
+                self.datetime_input("day", "time", c["start"]),
                 st.number_input("duration (mins)?", min_value=0, step=15, value=c["duration"]))
 
+    @staticmethod
+    def blank_task():
+        # defaults for a new task form, due tonight
+        return {"task_name":"", "long_goal":"", "short_goal":"", "due":f"{dt.date.today():%Y-%m-%d} 23:59",
+                "est_mins":0, "quartile":1, "mvp":"", "max":""}
+
     def task_fields(self, task):
-        # task form inputs, filled with task's values (col -> value)
+        # task form inputs, filled with task's values (field -> value). due is None if the time is invalid
         return {
             "task_name": st.text_input("task_name", task["task_name"]),
             "long_goal": st.selectbox("long_goal", GOALS, index=self.pick(GOALS, task["long_goal"])),
             "short_goal": st.selectbox("short_goal", AREAS, index=self.pick(AREAS, task["short_goal"])),
-            "due MM/DD/YY": st.date_input("due date", dt.datetime.strptime(task["due MM/DD/YY"], "%m/%d/%y"), format="MM/DD/YYYY").strftime("%m/%d/%y"),
-            "due HH:MM": self.time_input("due time", dt.datetime.strptime(task["due HH:MM"], "%H:%M").strftime("%I:%M %p")),
+            "due": self.datetime_input("due date", "due time", task["due"]),
             "est_mins": st.number_input("est_mins", min_value=0, step=15, value=int(task["est_mins"])),
-            "quartile": st.selectbox("quartile", QUARTILES, index=self.pick(QUARTILES, task["quartile"])),
+            "quartile": st.selectbox("quartile", QUARTILES, index=self.pick(QUARTILES, str(task["quartile"]))),
             "mvp": st.text_input("mvp", task["mvp"]),
             "max": st.text_input("max", task["max"]),
         }
+
+    @staticmethod
+    def task_row(t):
+        # task as a display row
+        return {"task_name": t["task_name"], "long_goal": t["long_goal"], "short_goal": t["short_goal"], "due": show(t["due"]),
+                "est_mins": t["est_mins"], "quartile": t["quartile"], "mvp": t["mvp"], "max": t["max"],
+                "true_mins": t["true_mins"], "notes": t["notes"]}
 
     def get_page(self):
         return self.session.page
@@ -84,11 +99,13 @@ class App(Utils):
     def display_sidebar(self):
         # sidebar nav, one rounded button per page, current page highlighted
         # see assistant page comment
-        #pages = ["dashboard", "plan", "tasks", "commitments", "assistant", "weekly review", "add past logs","settings"]
-        pages = ["dashboard", "plan", "tasks", "commitments", "weekly review", "add past logs","settings"]
+        #pages = ["dashboard", "notes", "tasks", "commitments", "assistant", "weekly review", "add past logs","settings"]
+        pages = ["dashboard", "notes", "tasks", "commitments", "weekly review", "add past logs","settings"]
+        icons = {"dashboard": "home", "notes": "edit_note", "tasks": "task_alt", "commitments": "event", "assistant": "smart_toy",
+                 "weekly review": "insights", "add past logs": "history", "settings": "settings"}
         self.session.setdefault("page", pages[0])
         for name in pages:
-            if st.sidebar.button(name, width="stretch", type="primary" if self.on_page(name) else "secondary"):
+            if st.sidebar.button(name, icon=f":material/{icons[name]}:", width="stretch", type="primary" if self.on_page(name) else "secondary"):
                 self.session.page = name
                 # assistant page comment below
                 #if name == "assistant":
@@ -99,79 +116,66 @@ class App(Utils):
     def add_from_input(self, t):
         if t == "c":
             with st.form("commitment", clear_on_submit=True):
-                name, day, time, duration = self.commitment_fields("", {"day":dt.date.today().strftime("%m/%d/%y"), "time":"09:00", "duration":0})
-                if st.form_submit_button("add commitment") and name and time:
-                    name = self.planner.add_commitment(name, day, time, duration) # may get a count appended
-                    self.planner.save()
-                    self.session.commit_msg = f"added {name}"
+                name, start, duration = self.commitment_fields({"name":"", "start":f"{dt.date.today():%Y-%m-%d} 09:00", "duration":0})
+                if st.form_submit_button("add commitment") and name.strip() and start:
+                    self.planner.add_commitment(name, start, duration)
+                    self.session.commit_msg = f"added {name.strip()}"
                     st.rerun()
         else:
             with st.form("task", clear_on_submit=True):
-                new = {"task_name":"", "long_goal":"", "short_goal":"", "due MM/DD/YY":dt.date.today().strftime("%m/%d/%y"),
-                    "due HH:MM":"23:59", "est_mins":0, "quartile":1, "mvp":"", "max":""}
-                task = self.task_fields(new)
-                if st.form_submit_button("add task") and task["task_name"] and task["due HH:MM"]:
+                task = self.task_fields(self.blank_task())
+                if st.form_submit_button("add task") and task["task_name"].strip() and task["due"]:
                     self.planner.add_task(task)
-                    self.planner.save()
                     self.session.task_msg = f"added {task['task_name']}"
                     st.rerun()
 
     def select(self, t):
-        # dropdown of existing commitments (returns name) or tasks (returns index)
+        # dropdown of unfinished commitments or tasks, returns the id
         if t == "c":
-            commit = self.planner.open_commitments()
-            return st.selectbox("commitment", list(commit), format_func=lambda c: f"{c} ({commit[c]['day']} {commit[c]['time']})")
-        td = self.planner.state["task_dict"]
-        return st.selectbox("task", [i for i in range(len(td["task_name"])) if td["done"][i] != "Y"], # skip done tasks
-                            format_func=lambda i: f"{td['task_name'][i]} (due {td['due MM/DD/YY'][i]} {td['due HH:MM'][i]})")
+            commit = self.planner.commitments()
+            return st.selectbox("commitment", list(commit), format_func=lambda i: f"{commit[i]['name']} ({show(commit[i]['start'])})")
+        tasks = self.planner.tasks(open_only=True)
+        return st.selectbox("task", list(tasks), format_func=lambda i: f"{tasks[i]['task_name']} (due {show(tasks[i]['due'])})")
 
-    def edit_from_input(self, t, old):
+    def edit_from_input(self, t, item_id):
         if t == "c":
-            commit = self.planner.state["commitments"]
+            c = self.planner.commitment(item_id)
             with st.form("edit_commitment"):
-                    name, day, time, duration = self.commitment_fields(old, commit[old])
-                    notes = st.text_area("notes", commit[old].get("notes", ""))
-                    if st.form_submit_button("update commitment") and name and time:
-                        name = self.planner.update_commitment(old, name, day, time, duration, notes) # may get a count appended
-                        self.planner.save()
-                        self.session.commit_msg = f"updated {name}"
+                    name, start, duration = self.commitment_fields(c)
+                    notes = st.text_area("notes", c["notes"])
+                    if st.form_submit_button("update commitment") and name.strip() and start:
+                        self.planner.update_commitment(item_id, name, start, duration, notes)
+                        self.session.commit_msg = f"updated {name.strip()}"
                         st.rerun()
         else:
-            td = self.planner.state["task_dict"]
-            i = old
-            old = {col: td[col][i] for col in COLS}
+            old = self.planner.task(item_id)
             with st.form("edit"):
                 task = self.task_fields(old)
-                task["true_mins"] = st.number_input("true_mins", min_value=0, step=15, value=int(old["true_mins"] or 0)) # blank until first log
+                task["true_mins"] = st.number_input("true_mins", min_value=0, step=15, value=old["true_mins"])
                 task["notes"] = st.text_area("notes", old["notes"])
-                task["done"] = st.selectbox("done", ["N", "Y"], index=self.pick(["N", "Y"], old["done"]))
-                if st.form_submit_button("update task") and task["task_name"] and task["due HH:MM"]:
-                    self.planner.update_task(i, task)
-                    self.planner.save()
-                    self.session.task_msg = f"updated {task['task_name']}"
+                task["done"] = st.selectbox("done", ["N", "Y"], index=old["done"]) == "Y"
+                if st.form_submit_button("update task") and task["task_name"].strip() and task["due"]:
+                    self.planner.update_task(item_id, task)
+                    self.session.task_msg = f"updated {task['task_name'].strip()}"
                     st.rerun()
 
-    def delete_from_input(self, t, old):
+    def delete_from_input(self, t, item_id):
         if t == "c":
-            self.planner.delete_commitment(old)
-            self.planner.save()
-            self.session.commit_msg = f"deleted {old}"
+            self.session.commit_msg = f"deleted {self.planner.commitment(item_id)['name']}"
+            self.planner.delete_commitment(item_id)
             st.rerun()
         else:
-            td = self.planner.state["task_dict"]
-            i = old
-            self.session.task_msg = f"deleted {td['task_name'][i]}"
-            self.planner.delete_task(i)
-            self.planner.save()
-            # shift planned task indices past the deleted one
-            self.session.plan = [j - (j > i) for j in self.session.plan if j != i]
-            self.session.week = [j - (j > i) for j in self.session.week if j != i]
+            self.session.task_msg = f"deleted {self.planner.task(item_id)['task_name']}"
+            self.planner.delete_task(item_id)
+            # ids aren't reused, so just drop it from the plans
+            self.session.plan = [j for j in self.session.plan if j != item_id]
+            self.session.week = [j for j in self.session.week if j != item_id]
             st.rerun()
 
     def act(self, t):
         # t: "c" for commitments, "t" for tasks
         kind = "commitment" if t == "c" else "task"
-        existing = self.planner.open_commitments() if t == "c" else [d for d in self.planner.state["task_dict"]["done"] if d != "Y"] # unfinished only
+        existing = self.planner.commitments() if t == "c" else self.planner.tasks(open_only=True) # unfinished only
         action = st.selectbox("action", ["add", "edit", "delete"])
         if action == "add":
             self.add_from_input(t)
@@ -187,13 +191,14 @@ class App(Utils):
     def commitments(self):
         # create header
         st.header("Commitments")
-        commit = self.planner.open_commitments() # done ones stay saved with their notes, just not shown
+        commit = self.planner.commitments() # done ones stay saved with their notes, just not shown
         if self.session.get("commit_msg"):
             st.success(self.session.pop("commit_msg"))
 
-        # display unfinished commitments as df
+        # display unfinished commitments, soonest first
         if commit:
-            st.dataframe(commit)
+            st.dataframe([{"name": c["name"], "start": show(c["start"]), "duration": c["duration"], "notes": c["notes"]}
+                          for c in commit.values()], hide_index=True)
 
         # actions: edit add or delete
         self.act('c') # specify commitment = c
@@ -204,8 +209,8 @@ class App(Utils):
         st.header("tasks")
 
         # show existing tasks
-        td = self.planner.state["task_dict"]
-        st.dataframe(td)
+        tasks = self.planner.tasks(open_only=True)
+        st.dataframe([self.task_row(t) for t in reversed(tasks.values())], hide_index=True) # most recently added first
 
         # cross off areas as they're covered
         cols = st.columns(len(AREAS))
@@ -224,34 +229,56 @@ class App(Utils):
         # actions: edit add or delete
         self.act('t') # specify task = t
 
-    def plan_page(self):
-        # header
-        st.header("plan")
+    def notes_page(self):
+        wd = self.workdata
+        st.header("notes")
 
-        # display plan as dataframe
-        td = self.planner.state["task_dict"]
-        if self.session.week:
-            st.dataframe({col: [td[col][i] for i in self.session.week] for col in td})
-        else:
-            st.info("no tasks planned")
+        # hours per day over the last 6 months, brightest at the daily hour goal
+        st.plotly_chart(wd.hours_heatmap(week_start=self.settings["week_start"]), config={"displayModeBar": False})
 
-        # form - create a new plan
-        stop_time = self.time_input("when should work end today?", self.settings["work_day_end"])
-        if st.button("plan") and stop_time:
-            # plan today only using current time, stop time, hour goal - originally on plan page, now only dashboard
-            # (focus on today's tasks but enable planning head - previous assumes perfect day-to-day execution)
-            stop_time = dt.datetime.strptime(stop_time, "%H:%M").time()
-            self.session.plan = self.planner.plan(self.settings["hour_goal"], stop_time, one_day=True)
-            # plan week ahead from now - displayed on plan page. stop time omitted - only used for w/in day calcs
-            self.session.week = self.planner.plan(self.settings["hour_goal"], stop_time, one_day=False)
-            st.rerun()
+        # hours, logs, and notes for any day up to today
+        day = st.date_input("day", value="today", max_value="today", format="MM/DD/YYYY")
+        if day:
+            st.write(f"{wd.get_day_hrs(day):.2f} hours logged on {day:%m/%d/%Y}")
+            st.dataframe(wd.get_day_logs(day), hide_index=True)
+
+            # every note written that day, each labeled with when it was written and its task, commitment, or grade
+            notes = [self.label_note(n) for n in wd.notes_on(day)]
+            st.markdown("**notes:**  \n" + ("\n".join(f"- {n}" for n in notes) if notes else "none"))
+
+            # add a note to the selected day. today's notes are stamped with the current time, past days take a time (default now)
+            today = day == dt.date.today()
+            with st.form("daily_note", clear_on_submit=True):
+                # default kept fixed until a note is added, so a typed time isn't reset when the minute changes
+                default = self.session.setdefault("note_time", dt.datetime.now().strftime("%I:%M %p"))
+                time = None if today else self.time_input("time written", default)
+                note = st.text_area("add notes")
+                if st.form_submit_button("add note") and note.strip() and (today or time):
+                    # stored as "HH:MM" (24h)
+                    wd.add_daily_note(day, dt.datetime.now().strftime("%H:%M") if today else time, note)
+                    self.session.pop("note_time")
+                    st.rerun()
+
+    @staticmethod
+    def label_note(n):
+        # note row from notes_on -> "[time] [task: name] note", no label for daily notes
+        label = f"[{dt.datetime.strptime(n['time'], '%H:%M'):%I:%M %p}] " if n["time"] else "[no time] "
+        if n["kind"] == "task":
+            label += f"[task: {n['task_name']}] "
+        elif n["kind"] == "commitment":
+            label += f"[commitment: {n['commitment_name']}] "
+        elif n["kind"] == "grade":
+            score = "" if n["score"] is None else f", {n['score']:g}"
+            label += f"[grade: {n['class']} {n['type']} {n['grade_name']}{score}] "
+        return label + n["note"]
 
     # tasks due before a commitment starts are listed before it, otherwise plan order is kept
-    def order(self, item, commits, td, starts):
+    def order(self, item, commits, tasks):
         kind, x = item
+        starts = [dt.datetime.fromisoformat(c["start"]) for c in commits.values()]
         if kind == "commit":
-            return (commits.index(x), 1)
-        due = self.planner.parse_due(td["due MM/DD/YY"][x], td["due HH:MM"][x])
+            return (list(commits).index(x), 1)
+        due = dt.datetime.fromisoformat(tasks[x]["due"])
         return (next((k for k, s in enumerate(starts) if due < s), len(starts)), 0)
 
     def dashboard(self):
@@ -269,143 +296,138 @@ class App(Utils):
             pct = lambda v: v / ticks[-1] * 100
             tick_html = "".join(
                 f'<div style="position:absolute;left:{pct(t)}%;top:-4px;height:36px;'
-                f'width:1px;background:#333;"></div>'
+                f'width:1px;background:#c3c2b7;"></div>'
                 f'<div style="position:absolute;left:{pct(t)}%;top:34px;'
-                f'transform:translateX(-50%);font-size:10px;color:#444;">{t:g}</div>'
+                f'transform:translateX(-50%);font-size:10px;color:#c3c2b7;">{t:g}</div>'
                 for t in ticks
             )
             st.markdown(
                 f'<div style="margin:1em 0 2.5em 0;">'
                 f'<div style="font-size:0.9em;margin-bottom:6px;">'
                 f'total hours worked: <b>{total:.2f}</b></div>'
-                f'<div style="position:relative;height:28px;background:#eee;border-radius:4px;">'
+                f'<div style="position:relative;height:28px;background:#2c2c2a;border-radius:4px;">'
                 f'<div style="position:absolute;left:0;top:0;height:100%;width:{min(pct(total), 100)}%;'
-                f'background:steelblue;border-radius:4px;"></div>'
+                f'background:#3987e5;border-radius:4px;"></div>'
                 f'{tick_html}</div></div>',
                 unsafe_allow_html=True,
             )
         else:
             st.write(f"total hours worked: **{total:.2f}**")
 
-        # hours for any day from the first entry to today
-        day = st.date_input("show hours for day", value=None, min_value=wd.get_first_day(), max_value="today", format="MM/DD/YYYY")
-        if day:
-            date = day.strftime('%m/%d/%y')
-            st.write(f"{wd.get_day_hrs(day):.2f} hours logged on {date}")
-            st.dataframe(wd.get_day_logs(day), hide_index=True)
+        # plan today and the week ahead, work ends at the work day end setting
+        if st.button("plan"):
+            stop_time = dt.datetime.strptime(self.planner.convert_24h(self.settings["work_day_end"]), "%H:%M").time()
+            # classes with lower estimated grades rank higher
+            priorities = self.get_review().class_priorities(self.settings["grade_weights"])
+            # today: only tasks that fit between now and the work day end, minus today's commitments
+            self.session.plan = self.planner.plan(self.settings["hour_goal"], stop_time, one_day=True, priorities=priorities)
+            # week ahead from now. stop time only used for today, later days start at midnight
+            self.session.week = self.planner.plan(self.settings["hour_goal"], stop_time, one_day=False, priorities=priorities)
+            st.rerun()
 
-            # that day's notes: daily notes, notes on tasks due that day, grades from that day
-            td = self.planner.state["task_dict"]
-            # each labeled with when it was written, its task, or its grade
-            notes = [f"[{time_written or 'no time'}] {note}" for time_written, note in wd.daily_notes.get(date, [])]
-            notes += [f"[task: {td['task_name'][i]}] {td['notes'][i]}" for i in range(len(td["task_name"]))
-                      if td["due MM/DD/YY"][i] == date and td["notes"][i]]
-            grades = self.get_review().grades()
-            if grades is not None:
-                notes += [f"[grade: {g['class']} {g['type']} {g['name']}, {g['score']}] {g['notes']}" for _, g in grades.iterrows()
-                          if self.parse_due(g["date"], "12:00").date() == day]
-            st.markdown("**notes:**  \n" + ("\n".join(f"- {n}" for n in notes) if notes else "none"))
-
-            # add to today's notes
-            if day == dt.date.today():
-                with st.form("daily_note", clear_on_submit=True):
-                    note = st.text_area("add notes")
-                    if st.form_submit_button("add note") and note.strip():
-                        wd.add_daily_note(date, dt.datetime.now().strftime("%I:%M %p"), note)
-                        st.rerun()
-
-        # reward/break message from the last log, kept across the rerun
+        # messages from the last log, kept across the rerun: finished item, reward/break. balloons on a reward milestone
+        if self.session.get("done_msg"):
+            st.toast(self.session.pop("done_msg"), icon=":material/check_circle:")
         if self.session.get("work_msg"):
-            st.success(self.session.pop("work_msg"))
+            st.toast(self.session.pop("work_msg"), icon=":material/coffee:", duration="long")
+        if self.session.pop("milestone", False):
+            st.balloons()
 
         # show tasks
-        td = self.planner.state["task_dict"]
-        commit = self.planner.state["commitments"]
-        plan = self.session.week
-        todo = [i for i in plan if td["done"][i] != "Y"]
-        today = dt.date.today().strftime("%m/%d/%y")
-        commits = sorted([c for c in self.planner.open_commitments() if commit[c]["day"] == today], key=lambda c: commit[c]["time"])
-        starts = [self.planner.parse_due(today, commit[c]["time"]) for c in commits]
-        top_todo = todo[:5] # top 5 tasks for focus
-        items = sorted([("task", i) for i in top_todo] + [("commit", c) for c in commits], key=lambda item: self.order(item, commits, td, starts))
+        tasks = self.planner.tasks()
+        # today's plan: only tasks that fit between now and the day end, minus today's commitments. deleted tasks dropped
+        plan = [i for i in self.session.plan if i in tasks]
+        todo = [i for i in plan if not tasks[i]["done"]]
+        today = f"{dt.date.today():%Y-%m-%d}"
+        # today's unfinished commitments, soonest first
+        commits = {i: c for i, c in self.planner.commitments().items() if c["start"][:10] == today}
+        items = sorted([("task", i) for i in todo] + [("commit", c) for c in commits], key=lambda item: self.order(item, commits, tasks))
 
         # originally: progress bar for planned tasks completed. issue: plan regenerated (i.e. all complete) --> "progress" lost
         # if plan:
             # n_done = len(plan) - len(todo)
             # st.progress(n_done / len(plan), text=f"{n_done}} tasks done")
+        # today's plan, in order
         if items:
-            kind, x = st.selectbox("working on", items, format_func=lambda it: td["task_name"][it[1]] if it[0] == "task" else f"{it[1]} (commitment)")
+            st.dataframe([{"name": commits[x]["name"], "kind": "commitment", "area": "", "est mins": commits[x]["duration"], "due": show(commits[x]["start"]), "mvp": ""}
+                          if kind == "commit" else
+                          {"name": tasks[x]["task_name"], "kind": "task", "area": tasks[x]["short_goal"], "est mins": tasks[x]["est_mins"],
+                           "due": show(tasks[x]["due"]), "mvp": tasks[x]["mvp"]}
+                          for kind, x in items], hide_index=True)
+        elif plan:
+            st.success("all planned tasks and commitments done")
+        else:
+            st.info("no tasks planned, click plan above")
+
+        # search any unfinished task or today's commitment to log, planned items listed first
+        options = items + [("task", i) for i, t in tasks.items() if not t["done"] and i not in todo]
+        choice = st.selectbox("working on", options, index=None, placeholder="search tasks and commitments",
+                              format_func=lambda it: f"{tasks[it[1]]['task_name']} (due {show(tasks[it[1]]['due'])})"
+                              if it[0] == "task" else f"{commits[it[1]]['name']} (commitment)")
+        if choice:
+            kind, x = choice
             if kind == "task":
-                name = td["task_name"][x]
-                st.write(f"{td['short_goal'][x]} · est {td['est_mins'][x]} mins · due {td['due MM/DD/YY'][x]} {td['due HH:MM'][x]}")
-                st.write(f"mvp: {td['mvp'][x]}  \nmax: {td['max'][x]}")
-                if td["notes"][x]:
-                    st.write(f"notes so far: {td['notes'][x]} ({td['true_mins'][x]} mins)")
+                t = tasks[x]
+                name = t["task_name"]
+                st.write(f"{t['short_goal']} · est {t['est_mins']} mins · due {show(t['due'])}")
+                st.write(f"mvp: {t['mvp']}  \nmax: {t['max']}")
+                if t["notes"]:
+                    st.write(f"notes so far: {t['notes']} ({t['true_mins']} mins)")
             else:
-                name = x
-                st.write(f"{commit[x]['time']} · {commit[x]['duration']} mins")
-                if commit[x].get("notes"):
-                    st.write(f"notes so far: {commit[x]['notes']}")
+                c = commits[x]
+                name = c["name"]
+                st.write(f"{c['start'][11:]} · {c['duration']} mins")
+                if c["notes"]:
+                    st.write(f"notes so far: {c['notes']}")
             with st.form("log", clear_on_submit=True):
                 # commitments default to their scheduled duration
-                mins = st.number_input("true mins", min_value=0, step=15, value=commit[x]["duration"] if kind == "commit" else 0)
+                mins = st.number_input("true mins", min_value=0, step=15, value=commits[x]["duration"] if kind == "commit" else 0)
                 notes = st.text_area("notes")
-                done = st.selectbox("done", ["N", "Y"])
+                done = st.selectbox("done", ["N", "Y"]) == "Y"
                 if st.form_submit_button("submit"):
                     if kind == "task":
                         self.planner.log_task(x, mins, notes, done)
                     else:
                         self.planner.log_commitment(x, notes, done)
-                    self.planner.save()
                     if mins:
+                        milestones = len(wd.get_rewards_hours())
                         self.session.work_msg = wd.log_time(mins, name)
+                        self.session.milestone = len(wd.get_rewards_hours()) < milestones # log_time drops a reached milestone
+                    if done:
+                        self.session.done_msg = f"finished {name}"
                     st.rerun()
-        elif plan:
-            st.success("all planned tasks and commitments done")
-        else:
-            st.info("no tasks planned, make a plan on the plan page")
+
+        # week ahead plan, collapsed
+        if self.session.week:
+            with st.expander("week ahead"):
+                st.dataframe([self.task_row(tasks[i]) for i in self.session.week if i in tasks], hide_index=True)
 
     def add_past(self):
         # retroactive work logs, only written to the hours csv
         st.header("add past logs")
 
         with st.form("log info", clear_on_submit=True):
-            new = {"task_name":"", "long_goal":"", "short_goal":"", "due MM/DD/YY":dt.date.today().strftime("%m/%d/%y"),
-                    "due HH:MM":"23:59", "est_mins":0, "quartile":1, "mvp":"", "max":""}
-            task = self.task_fields(new)
+            task = self.task_fields(self.blank_task())
             name = task["task_name"].strip()
             task["true_mins"] = st.number_input("true_mins", min_value=0, step=15, value=0)
             task["notes"] = st.text_area("notes","")
-            task["done"] = "Y"
-            if st.form_submit_button("log") and name and task["due HH:MM"] and task["true_mins"]:
-                t = self.planner.parse_due(task["due MM/DD/YY"], task["due HH:MM"]).timestamp()
+            task["done"] = True
+            if st.form_submit_button("log") and name and task["due"] and task["true_mins"]:
+                t = dt.datetime.fromisoformat(task["due"]).timestamp()
                 msg = self.workdata.log_time(task["true_mins"], name, t)
                 self.planner.add_task(task)
-                self.planner.save()
-                st.success(f"logged {task["true_mins"]} mins of {name} on {task["due MM/DD/YY"]} at {task["due HH:MM"]}. {msg}")
-
-        # retroactive daily notes, only written to the daily notes csv
-        st.subheader("daily note")
-        with st.form("past note", clear_on_submit=True):
-            date = st.date_input("date", max_value="today", format="MM/DD/YYYY").strftime("%m/%d/%y")
-            time = self.time_input("time written", "12:00 PM")
-            note = st.text_area("note")
-            if st.form_submit_button("add note") and time and note.strip():
-                # stored as "HH:MM AM/PM", like notes added on the dashboard
-                time = dt.datetime.strptime(time, "%H:%M").strftime("%I:%M %p")
-                self.workdata.add_daily_note(date, time, note)
-                st.success(f"added note for {date} at {time}")
+                st.success(f"logged {task["true_mins"]} mins of {name} on {show(task["due"])}. {msg}")
 
         # retroactive grades, written to the grades csv
         st.subheader("grade")
         wr = self.get_review()
-        types = [] if wr.grades() is None else list(wr.grades()["type"].unique()) # pick existing or type a new one
+        types = wr.grade_types() # pick existing or type a new one
         with st.form("past grade", clear_on_submit=True):
             grade = {
                 "name": st.text_input("name"),
                 "class": st.selectbox("class", CLASSES),
                 "type": st.selectbox("type", types, index=None, accept_new_options=True),
-                "date": st.date_input("date", max_value="today", format="MM/DD/YYYY").strftime("%m/%d/%y"),
+                "date": f"{st.date_input("date", max_value="today", format="MM/DD/YYYY"):%Y-%m-%d}",
                 "score": st.number_input("score", min_value=0.0, step=1.0),
                 "notes": st.text_area("notes"),
             }
@@ -419,13 +441,17 @@ class App(Utils):
         wo = "work day end time"
         we = "week start day"
         m = "min_work_session"
-        options = [h, wo, we, m]
+        gw = "grade weights"
+        options = [h, wo, we, m, gw]
         keys = {h: "hour_goal", wo: "work_day_end", we: "week_start", m: "min_work_session"}
         # display header
         st.header(f"update settings: {', '.join(options)}")
 
         # choose the setting to update
         change = st.selectbox("select setting to change", options)
+        if change == gw:
+            self.grade_weights_form()
+            return
 
         key = keys[change]
         old = self.settings[key]
@@ -442,6 +468,40 @@ class App(Utils):
             self.settings.update(key, new_val)
             st.success(f"{change} set to {new_val}")
 
+    def grade_weights_form(self):
+        # weight % per assignment type for a class, must add up to 100
+        course = st.selectbox("class", CLASSES)
+        types = self.get_review().grade_types(course)
+        if not types:
+            st.info(f"no grades for {course} yet, add one on the add past logs page")
+            return
+        old = self.settings["grade_weights"].get(course, {})
+        with st.form("grade_weights"):
+            new = {t: st.number_input(f"{t} weight (%)", min_value=0.0, max_value=100.0, step=5.0, value=float(old.get(t, 0))) for t in types}
+            if st.form_submit_button("update weights"):
+                if abs(sum(new.values()) - 100) > 1e-6:
+                    st.error(f"weights add up to {sum(new.values()):g}%, must be 100%")
+                else:
+                    self.settings.update("grade_weights", {**self.settings["grade_weights"], course: new})
+                    st.success(f"{course} weights set to " + ", ".join(f"{t} {w:g}%" for t, w in new.items()))
+
+    def grade_meters(self, wr):
+        # one row per class: name, estimated grade as a bar out of 100%, figure + the task priority it adds
+        weights = self.settings["grade_weights"]
+        rows = ""
+        for c in CLASSES:
+            est = wr.estimate_grade(c, weights)
+            if est is None:
+                fill, figure = 0, '<span style="opacity:0.6;">no estimate, set weights in settings</span>'
+            else:
+                fill, figure = min(max(est, 0), 100), f"<b>{est:.1f}%</b> · priority +{max(0, (100 - est) / 25):.2f}"
+            rows += (f'<div style="display:grid;grid-template-columns:8em 1fr 18em;gap:12px;align-items:center;margin:6px 0;">'
+                     f'<div>{c}</div>'
+                     f'<div style="height:10px;background:rgba(128,128,128,0.2);border-radius:4px;">'
+                     f'<div style="height:100%;width:{fill}%;background:#3987e5;border-radius:4px;"></div></div>'
+                     f'<div style="font-size:0.9em;">{figure}</div></div>')
+        st.markdown(f'<div style="margin:0.5em 0 1.5em 0;">{rows}</div>', unsafe_allow_html=True)
+
     def review_week(self):
         # display header
         st.header("review past week")
@@ -451,7 +511,7 @@ class App(Utils):
             self.session.review_summary = None
             self.session.review = True
             # rebuild from current tasks
-            self.session.wr = WeeklyReview(self.planner.state["task_dict"])
+            self.session.wr = WeeklyReview()
 
         if self.session.get("review"):
 
@@ -459,10 +519,16 @@ class App(Utils):
 
             # Show week's grades for selected class, trends by assignment type
             st.subheader("Grades")
+            self.grade_meters(wr)
             course = st.selectbox("Select class", CLASSES)
-            if wr.grades() is None:
-                st.info("no grades.csv found")
+            if not wr.has_grades():
+                st.info("no grades yet, add one on the add past logs page")
             elif course:
+                estimate = wr.estimate_grade(course, self.settings["grade_weights"])
+                if estimate is None:
+                    st.info(f"set {course}'s assignment weights in settings to see a grade estimate")
+                else:
+                    st.metric(f"estimated {course} grade", f"{estimate:.1f}%")
                 st.markdown("**Grades this week:**")
                 st.dataframe(wr.get_week_grades(), hide_index=True)
                 st.markdown("**Trends by assignment:**")
@@ -496,7 +562,7 @@ class App(Utils):
             #if self.session.get("review_summary") is None:
             #    with st.spinner("summarizing notes (first run downloads the model)"):
             #        self.session.review_summary = load_assistant().summary(wr.get_week_from_df(), wr.get_week_grades(),
-            #                                                               wr.get_week_daily_notes(self.workdata.daily_notes))
+            #                                                               wr.get_week_daily_notes())
             #st.text(self.session.review_summary)
 
     def assistant_page(self):
@@ -505,7 +571,7 @@ class App(Utils):
         with st.spinner("Reviewing notes..."):
             # notes are cleared each time the page is opened, so this runs once per visit
             if not a.notes:
-                a.load_docs_for_retrieval(self.planner.state["task_dict"], self.get_review().grades(), self.workdata.daily_notes)
+                a.load_docs_for_retrieval(list(self.planner.tasks().values()), self.get_review().get_all_grades(), self.get_review().get_daily_notes())
             st.success("Done!")
         query = st.text_input("Ask a question")
         if query and st.button("Send"):
@@ -522,8 +588,8 @@ class App(Utils):
         elif self.on_page("tasks"):
             self.tasks()
 
-        elif self.on_page("plan"):
-            self.plan_page()
+        elif self.on_page("notes"):
+            self.notes_page()
 
         elif self.on_page("dashboard"):
             self.dashboard()

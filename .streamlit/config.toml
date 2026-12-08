@@ -1,0 +1,9 @@
+[theme]
+base = "dark"
+# blue accent, matches the hours bar and grade meters
+primaryColor = "#3987e5"
+baseRadius = "medium"
+font = "sans-serif"
+# charts, dark mode steps: fixed categorical order (colorblind-checked), one-hue blue ramp for magnitude (brighter = more)
+chartCategoricalColors = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]
+chartSequentialColors = ["#184f95", "#1c5cab", "#256abf", "#2a78d6", "#3987e5", "#5598e7", "#6da7ec", "#86b6ef", "#9ec5f4", "#cde2fb"]
