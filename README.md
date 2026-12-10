@@ -21,23 +21,29 @@ Made for one person's workflow (classes, areas, and goals are set in `utils.py`)
 - **Assistant** (disabled in sidebar for now): RAG Q+A over task notes, grades, and daily notes. retrieves with BM25 + semantic search (all-MiniLM-L6-v2) and answers with a local Mistral-7B-Instruct (llama.cpp).
 
 ## Demo
-### Dashboard with total hours progress bar, a day's logs and notes, and the current task log form
-![Dashboard with total hours progress bar, a day's logs and notes, and the current task log form](imgs/dashboard.png)
 
-### Plan page with the week's planned tasks ordered by quartile and deadline
-![Plan page with the week's planned tasks ordered by quartile and deadline](imgs/plan.png)
+Screenshots use generated demo data.
+
+### Dashboard with total hours progress bar, today's plan with commitments, and the log form for the task being worked on
+![Dashboard with total hours progress bar, today's plan with commitments, and the log form for the task being worked on](imgs/dashboard.png)
+
+### Notes page with the hours heatmap, a day's logged sessions, and that day's notes
+![Notes page with the hours heatmap, a day's logged sessions, and that day's notes](imgs/notes.png)
 
 ### Tasks page with the task table, area checkboxes, and add task form
 ![Tasks page with the task table, area checkboxes, and add task form](imgs/tasks.png)
 
-### Commitments page with today's and upcoming commitments
-![Commitments page with today's and upcoming commitments](imgs/commitments.png)
+### Commitments page with upcoming commitments and the add commitment form
+![Commitments page with upcoming commitments and the add commitment form](imgs/commitments.png)
 
-### Weekly review with grade trends, hours per day, est vs true mins, estimate error, and mins per day by goal
-![Weekly review with grade trends, hours per day, est vs true mins, estimate error, and mins per day by goal](imgs/weekly_review.png)
+### Weekly review with estimated grades, grade trends, hours per day, est vs true mins, estimate error, and mins per day by goal
+![Weekly review with estimated grades, grade trends, hours per day, est vs true mins, estimate error, and mins per day by goal](imgs/weekly_review.png)
 
-### Add past logs page with forms for past work sessions, daily notes, and grades
-![Add past logs page with forms for past work sessions, daily notes, and grades](imgs/add_past_logs.png)
+### Add past logs page with forms for past work sessions and grades
+![Add past logs page with forms for past work sessions and grades](imgs/add_past_logs.png)
+
+### Settings page with assignment type weights for a class
+![Settings page with assignment type weights for a class](imgs/settings.png)
 
 ## Setup
 
